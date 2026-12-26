@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>오늘의 시장 지도</title>
+<meta name="theme-color" content="#0a0e13">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="시장 지도">
+<meta name="robots" content="noindex, nofollow">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<style>
+html,body{margin:0;background:#0a0e13;color:#e9eef5;font-family:-apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Noto Sans KR","Malgun Gothic",system-ui,sans-serif}
+#lock{display:none;max-width:420px;margin:14vh auto 0;padding:0 18px;text-align:center}
+#lock.on{display:block}
+h2{font-size:22px;margin:0 0 8px}
+p{font-size:13px;color:#8d99a8;line-height:1.6}
+input{width:100%;box-sizing:border-box;margin-top:14px;padding:13px 14px;border-radius:12px;border:1px solid rgba(255,255,255,.16);background:#0f151d;color:#fff;font-size:16px}
+button{width:100%;margin-top:10px;padding:13px;border-radius:12px;border:0;background:#f3d98b;color:#1b1608;font-size:15px;font-weight:850}
+#err{color:#ff8a95;font-size:13px;min-height:20px;margin-top:8px}
+#wait{padding:30vh 0 0;text-align:center;color:#8d99a8;font-size:14px}
+</style>
+</head>
+<body>
+<div id="wait">여는 중…</div>
+<div id="lock">
+  <h2>오늘의 시장 지도</h2>
+  <p>비밀번호를 한 번만 입력하세요. 이 휴대폰에만 기억됩니다.</p>
+  <input id="pw" type="password" autocomplete="current-password" placeholder="비밀번호">
+  <button id="go">열기</button>
+  <div id="err"></div>
+</div>
+<script>
+// 비밀번호 입력창만 공개 — 지도 화면(app.html.enc)과 자료(data/)는 모두 잠겨 있다 (PBKDF2 → HMAC 열쇠 · HMAC 흐름 · HMAC 검증 · gzip)
+(function () {
+  "use strict";
+  const SALT = "market-map/seal/v1", ROUNDS = 200000, te = new TextEncoder();
+  const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+  const tob64 = a => btoa(String.fromCharCode(...a));
+  const $ = id => document.getElementById(id);
+  const store = {
+    get: k => { try { return localStorage.getItem(k); } catch (e) { return null; } },
+    set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} },
+    del: k => { try { localStorage.removeItem(k); } catch (e) {} }
+  };
+  const hmacKey = (raw, use) => crypto.subtle.importKey("raw", raw, {name: "HMAC", hash: "SHA-256"}, false, [use]);
+  async function keysFrom(master) {
+    const base = await hmacKey(master, "sign");
+    const enc = new Uint8Array(await crypto.subtle.sign("HMAC", base, te.encode("enc")));
+    const mac = new Uint8Array(await crypto.subtle.sign("HMAC", base, te.encode("mac")));
+    return {enc: await hmacKey(enc, "sign"), mac: await hmacKey(mac, "verify")};
+  }
+  async function masterFrom(password) {
+    const base = await crypto.subtle.importKey("raw", te.encode(password), "PBKDF2", false, ["deriveBits"]);
+    return new Uint8Array(await crypto.subtle.deriveBits({name: "PBKDF2", hash: "SHA-256", salt: te.encode(SALT), iterations: ROUNDS}, base, 256));
+  }
+  async function unseal(text, keys) {
+    const box = JSON.parse(text), nonce = b64(box.nonce), body = b64(box.data), tag = b64(box.tag);
+    const signed = new Uint8Array(7 + nonce.length + body.length);
+    signed.set(te.encode("seal-v1")); signed.set(nonce, 7); signed.set(body, 7 + nonce.length);
+    if (!await crypto.subtle.verify("HMAC", keys.mac, tag, signed)) { const e = new Error("password"); e.password = true; throw e; }
+    const blocks = Math.ceil(body.length / 32), stream = new Uint8Array(blocks * 32), jobs = [];
+    for (let i = 0; i < blocks; i++) {
+      const message = new Uint8Array(24); message.set(nonce);
+      new DataView(message.buffer).setUint32(16, Math.floor(i / 4294967296)); new DataView(message.buffer).setUint32(20, i >>> 0);
+      jobs.push(crypto.subtle.sign("HMAC", keys.enc, message).then(part => stream.set(new Uint8Array(part), i * 32)));
+    }
+    await Promise.all(jobs);
+    const raw = new Uint8Array(body.length);
+    for (let i = 0; i < body.length; i++) raw[i] = body[i] ^ stream[i];
+    return JSON.parse(await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream("gzip"))).text());
+  }
+  async function open(master) {
+    const response = await fetch("app.html.enc?t=" + Date.now(), {cache: "no-store"});
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    const page = await unseal(await response.text(), await keysFrom(master));
+    store.set("mm_master", tob64(master));
+    window.__MM_MASTER_B64 = tob64(master);
+    document.open(); document.write(page.html); document.close();
+  }
+  function ask(message) {
+    $("wait").style.display = "none"; $("lock").classList.add("on"); $("err").textContent = message || "";
+    setTimeout(() => $("pw").focus(), 50);
+  }
+  $("go").addEventListener("click", async () => {
+    if (!$("pw").value) return;
+    $("err").textContent = "확인하는 중…";
+    try { await open(await masterFrom($("pw").value)); }
+    catch (e) { $("err").textContent = e.password ? "비밀번호가 맞지 않습니다." : "열 수 없습니다 · 잠시 뒤 다시 해 보세요 (" + e.message + ")"; }
+  });
+  $("pw").addEventListener("keydown", e => { if (e.key === "Enter") $("go").click(); });
+  if ("serviceWorker" in navigator) {
+    const controlled = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.register("sw.js").then(reg => reg.update()).catch(() => {});
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      let again = false;
+      try { again = controlled && !sessionStorage.getItem("mm_sw_reloaded"); sessionStorage.setItem("mm_sw_reloaded", "1"); } catch (e) {}
+      if (again) location.reload();
+    });
+  }
+  (async () => {
+    if (!window.crypto || !crypto.subtle || typeof DecompressionStream === "undefined") {
+      ask("이 브라우저는 너무 오래되어 열 수 없습니다 (iOS 16.4 이상 · 최신 크롬)."); $("go").disabled = true; return;
+    }
+    const saved = store.get("mm_master");
+    if (saved) {
+      try { await open(b64(saved)); return; }
+      catch (e) { if (e.password) store.del("mm_master"); ask(e.password ? "비밀번호가 바뀌었습니다. 다시 입력하세요." : ""); return; }
+    }
+    ask("");
+  })();
+})();
+</script>
+</body>
+</html>
